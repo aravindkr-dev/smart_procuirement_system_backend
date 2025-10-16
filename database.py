@@ -6,10 +6,18 @@ from sqlalchemy.sql import func
 from datetime import datetime, timedelta
 from passlib.context import CryptContext
 from jose import JWTError, jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import os
+import warnings
+import logging
 from dotenv import load_dotenv
+
+# Suppress bcrypt version warning by redirecting passlib warnings to Python's logging
+warnings.filterwarnings("ignore", ".*error reading bcrypt version.*")
+
+# Suppress other common passlib warnings
+logging.getLogger("passlib").setLevel(logging.ERROR)
 
 # Load environment variables
 load_dotenv()
@@ -23,15 +31,20 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# Password hashing
+# Password hashing - Note: We're importing CryptContext for compatibility 
+# but using bcrypt directly to avoid passlib's bcrypt version detection issues
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# Import bcrypt directly for password hashing
+import bcrypt
 
 # JWT settings
 SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-here-change-in-production")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
-security = HTTPBearer()
+# Make bearer auth optional so we can fall back to cookie when header is absent
+security_optional = HTTPBearer(auto_error=False)
 
 # Database Models
 class User(Base):
@@ -107,30 +120,49 @@ def create_tables():
 import bcrypt
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """
+    Verify a password against a hash using bcrypt directly.
+    This avoids passlib's version detection issues.
+    """
     # Ensure password is a string and truncate if too long for bcrypt
     plain_password = str(plain_password)
     if len(plain_password) > 72:
         plain_password = plain_password[:72]
     
-    # Try passlib first, fallback to direct bcrypt if needed
     try:
-        return pwd_context.verify(plain_password, hashed_password)
-    except:
-        # Handle cases where the hash was created directly with bcrypt
-        try:
-            return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
-        except:
-            return False
+        # Convert password to bytes if it isn't already
+        if isinstance(plain_password, str):
+            plain_password = plain_password.encode('utf-8')
+            
+        # Convert hash to bytes if it isn't already
+        if isinstance(hashed_password, str):
+            hashed_password = hashed_password.encode('utf-8')
+            
+        return bcrypt.checkpw(plain_password, hashed_password)
+    except Exception as e:
+        # Log error but don't expose details
+        print(f"Password verification error (safe): {type(e).__name__}")
+        return False
 
 def get_password_hash(password: str) -> str:
+    """
+    Hash a password using bcrypt directly.
+    This avoids passlib's version detection issues.
+    """
     # Ensure password is a string and truncate if too long for bcrypt
     password = str(password)
     if len(password) > 72:
         password = password[:72]
     
-    # Use direct bcrypt implementation to avoid passlib issues
-    hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
-    return hashed.decode('utf-8')
+    try:
+        # Generate a new salt and hash the password
+        password_bytes = password.encode('utf-8')
+        hashed = bcrypt.hashpw(password_bytes, bcrypt.gensalt(rounds=12))
+        return hashed.decode('utf-8')
+    except Exception as e:
+        print(f"Password hashing error: {e}")
+        # Fallback to a different approach if something goes wrong
+        raise ValueError("Could not hash password securely")
 
 # JWT utilities
 def create_access_token(data: dict, expires_delta: timedelta = None):
@@ -143,8 +175,24 @@ def create_access_token(data: dict, expires_delta: timedelta = None):
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
-def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    token = credentials.credentials
+def verify_token(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security_optional)):
+    """
+    Verify JWT from Authorization header if present; otherwise fall back to 'access_token' cookie.
+    This helps frontends that store the token in cookies instead of headers.
+    """
+    token = None
+    if credentials and credentials.credentials:
+        token = credentials.credentials
+    else:
+        token = request.cookies.get("access_token")
+
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         username: str = payload.get("sub")
