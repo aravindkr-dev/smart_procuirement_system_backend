@@ -138,8 +138,7 @@ def load_or_train_lstm(prophet_model, df_prophet):
         except Exception as e:
             # Catch file corruption or TF version issues
             print(f"   ❌ Failed to load existing LSTM model (Error: {e}). Retraining...")
-            os.remove(LSTM_MODEL_FILE)  # Delete corrupt file to force retraining
-            os.remove(SCALER_FILE)
+            # Note: We skip deleting files here to allow the user to manually fix the environment later
             pass  # Fall through to training block
 
     # --- Training Block ---
@@ -261,8 +260,52 @@ def run_integrated_pipeline():
     print(final_df[['ds', 'Hybrid_Yhat', 'Adjusted_Lower', 'Adjusted_Upper']].to_string(index=False))
     print("=" * 70)
 
-    # Optional: Save final forecast table
-    final_df.to_csv(f'final_hybrid_forecast_{COST_COL.replace(" ", "_")}.csv', index=False)
+    # --- New Plotting Section ---
+
+    # 0. Get Historical Data for plotting context
+    df_historical_for_plot = load_data_and_clean(COST_COL)
+
+    # 1. Prepare dataframes for plotting
+    plot_data_history = df_historical_for_plot.rename(columns={'y': 'Historical Price'})
+    plot_data_forecast = final_df.rename(columns={'Hybrid_Yhat': 'Forecast Price'})
+
+    # 2. Create the Figure
+    plt.figure(figsize=(14, 7))
+    plt.style.use('seaborn-v0_8-whitegrid')
+
+    # 3. Plot Historical Price (Black Dots)
+    plt.plot(plot_data_history['ds'], plot_data_history['Historical Price'],
+             label='Historical Price', color='#333333', linewidth=2)
+
+    # 4. Plot Hybrid Forecast (Blue Line)
+    plt.plot(plot_data_forecast['ds'], plot_data_forecast['Forecast Price'],
+             label='Hybrid Forecast (Prophet + LSTM)', color='#1f77b4', linewidth=2.5, linestyle='--')
+
+    # 5. Plot Uncertainty Bounds (Shaded Area)
+    plt.fill_between(plot_data_forecast['ds'],
+                     plot_data_forecast['Adjusted_Lower'],
+                     plot_data_forecast['Adjusted_Upper'],
+                     color='#1f77b4', alpha=0.2,
+                     label='80% Confidence Interval')
+
+    # 6. Add Titles and Labels
+    plt.title(f'Historical and Forecasted Price for {COST_COL}', fontsize=16)
+    plt.xlabel('Date', fontsize=12)
+    plt.ylabel(f'Price ({COST_COL.split()[0]} Units)', fontsize=12)
+
+    # Add a marker where the forecast begins
+    forecast_start_date = plot_data_forecast['ds'].iloc[0]
+    plt.axvline(x=forecast_start_date, color='red', linestyle=':', label='Forecast Start')
+
+    plt.legend(loc='upper left')
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.tight_layout()
+
+    # 7. Save and Show
+    plot_filename = f'hybrid_forecast_graph_{COST_COL.replace(" ", "_")}.png'
+    plt.savefig(plot_filename)
+    print(f"\n[GRAPH SAVED] Plot saved as {plot_filename}")
+    plt.show()
 
 
 if __name__ == "__main__":
