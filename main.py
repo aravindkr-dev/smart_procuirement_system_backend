@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, status, Response
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, status, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,18 +32,6 @@ class CustomJSONEncoder(json.JSONEncoder):
                 return None
             if math.isinf(obj):
                 return 1e308 if obj > 0 else -1e308
-        return super().default(obj)
-
-# Custom JSON encoder to handle NaN, Infinity values
-class CustomJSONEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if isinstance(obj, float):
-            if math.isnan(obj):
-                return "NaN"
-            elif math.isinf(obj) and obj > 0:
-                return "Infinity"
-            elif math.isinf(obj) and obj < 0:
-                return "-Infinity"
         return super().default(obj)
 from prophet import Prophet
 from prophet.serialize import model_to_json, model_from_json
@@ -87,29 +75,15 @@ app = FastAPI(
 # Use custom JSON encoder for the FastAPI application
 app.json_encoder = CustomJSONEncoder
 
-# Enable CORS
-# Configure CORS: allow specific frontend origins with credentials, or wildcard without credentials
-origins_env = os.getenv(
-    "FRONTEND_ORIGINS",
-    "http://localhost:5000,http://127.0.0.1:5000,http://localhost:3000,http://127.0.0.1:3000"
+# Enable CORS - Simplified for debugging
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["*"],
 )
-allowed_origins = [o.strip() for o in origins_env.split(",") if o.strip()]
-if "*" in allowed_origins:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-else:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=allowed_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
 # Create necessary directories
 os.makedirs("static", exist_ok=True)
@@ -168,7 +142,6 @@ class UserResponse(BaseModel):
 class Token(BaseModel):
     access_token: str
     token_type: str
-    user: UserResponse
     user: UserResponse
 
 # Material schemas
@@ -373,6 +346,21 @@ async def root():
         "documentation": "/docs"
     }
 
+# Handle OPTIONS requests explicitly for better CORS support
+@app.options("/{full_path:path}")
+async def options_handler(full_path: str):
+    """Handle all OPTIONS requests for CORS preflight."""
+    from fastapi import Response
+    return Response(
+        content="",
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+        }
+    )
+
 @app.get("/materials", response_model=List[MaterialInfo])
 async def list_materials(current_user: User = Depends(get_current_user)):
     """Get list of available materials with their latest prices."""
@@ -400,7 +388,7 @@ async def list_materials(current_user: User = Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/train")
-async def train_models(material: str, background_tasks: BackgroundTasks, current_user: User = Depends(require_role("admin"))):
+async def train_models(material: str, background_tasks: BackgroundTasks, current_user: User = Depends(require_role(["admin"]))):
     """Initialize model training for a specific material. Requires admin role."""
     try:
         # Check if material exists in dataset
@@ -425,7 +413,7 @@ async def train_models(material: str, background_tasks: BackgroundTasks, current
 
 # New endpoint to train all models at once
 @app.post("/train/all")
-async def train_all_models(background_tasks: BackgroundTasks, current_user: User = Depends(require_role("admin"))):
+async def train_all_models(background_tasks: BackgroundTasks, current_user: User = Depends(require_role(["admin"]))):
     """Train models for all available materials. Requires admin role."""
     try:
         df = pd.read_csv(FILE_PATH)
@@ -582,6 +570,19 @@ async def analyze_market_sentiment(request: SentimentRequest, current_user: User
         raise HTTPException(status_code=500, detail=str(e))
 
 # Authentication endpoints
+@app.options("/auth/login")
+async def login_options():
+    """Handle OPTIONS for login endpoint."""
+    return Response(
+        content="",
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+    )
+
 @app.post("/auth/register", response_model=UserResponse)
 async def register(user_data: UserRegister, db: Session = Depends(get_db)):
     """Register a new user."""
@@ -618,63 +619,212 @@ async def register(user_data: UserRegister, db: Session = Depends(get_db)):
 @app.post("/auth/login", response_model=Token)
 async def login(user_credentials: UserLogin, db: Session = Depends(get_db)):
     """Login and get access token."""
-    user = db.query(User).filter(User.username == user_credentials.username).first()
+    print(f"Login attempt for username: {user_credentials.username}")
     
-    if not user or not verify_password(user_credentials.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect username or password",
-            headers={"WWW-Authenticate": "Bearer"},
+    try:
+        user = db.query(User).filter(User.username == user_credentials.username).first()
+        
+        if not user:
+            print(f"User not found: {user_credentials.username}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect username or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        
+        print(f"User found: {user.username}, checking password...")
+        
+        if not verify_password(user_credentials.password, user.hashed_password):
+            print("Password verification failed")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect username or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        
+        if not user.is_active:
+            print(f"User account is inactive: {user.username}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account is inactive"
+            )
+        
+        print(f"Login successful for user: {user.username}, role: {user.role}")
+        
+        access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        access_token = create_access_token(
+            data={"sub": user.username}, expires_delta=access_token_expires
         )
-    
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Account is inactive"
+        
+        # Convert User object to serializable format using UserResponse schema
+        user_response = UserResponse(
+            id=user.id,
+            username=user.username,
+            email=user.email,
+            full_name=user.full_name,
+            role=user.role,
+            is_active=user.is_active,
+            created_at=user.created_at
         )
-    
-    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(
-        data={"sub": user.username}, expires_delta=access_token_expires
-    )
-    
-    # Convert User object to serializable format using UserResponse schema
-    user_response = UserResponse(
-        id=user.id,
-        username=user.username,
-        email=user.email,
-        full_name=user.full_name,
-        role=user.role,
-        is_active=user.is_active,
-        created_at=user.created_at
-    )
-    
-    # Create the token response
-    token_response = Token(
-        access_token=access_token,
-        token_type="bearer",
-        user=user_response
-    )
-    
-    # Create a custom response to set the cookie
-    response = Response(
-        content=token_response.json(),
-        media_type="application/json"
-    )
-    response.set_cookie(
-        key="access_token",
-        value=access_token,
-        httponly=True,
-        secure=False,  # set True if serving over HTTPS
-        samesite="Lax",
-        max_age=int(ACCESS_TOKEN_EXPIRE_MINUTES * 60)
-    )
-    return response
+        
+        # Create the token response
+        token_response = Token(
+            access_token=access_token,
+            token_type="bearer",
+            user=user_response
+        )
+        
+        # Create a custom response to set the cookie
+        response = Response(
+            content=token_response.json(),
+            media_type="application/json"
+        )
+        response.set_cookie(
+            key="access_token",
+            value=access_token,
+            httponly=True,
+            secure=False,  # set True if serving over HTTPS
+            samesite="Lax",
+            max_age=int(ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+        )
+        
+        print(f"Returning successful login response for: {user.username}")
+        return response
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Unexpected error during login: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error during login"
+        )
 
 @app.get("/auth/me", response_model=UserResponse)
 async def get_current_user_info(current_user: User = Depends(get_current_user)):
     """Get current user information."""
     return current_user
+
+@app.get("/auth/role-check")
+async def check_user_role(current_user: User = Depends(get_current_user)):
+    """Check current user's role and permissions."""
+    return {
+        "username": current_user.username,
+        "role": current_user.role,
+        "can_access_phi": current_user.role in ["buyer", "admin"],
+        "can_train_models": current_user.role == "admin",
+        "available_endpoints": {
+            "/phi/materials": "any authenticated user",
+            "/phi/recommend": "buyer or admin role required",
+            "/dashboard/procurement": "buyer or admin role required",
+            "/train": "admin role required"
+        }
+    }
+
+@app.get("/debug/users")
+async def list_users_debug(db: Session = Depends(get_db)):
+    """Debug endpoint to list all users (remove in production)."""
+    users = db.query(User).all()
+    return {
+        "total_users": len(users),
+        "users": [
+            {
+                "id": user.id,
+                "username": user.username,
+                "email": user.email,
+                "role": user.role,
+                "is_active": user.is_active
+            }
+            for user in users
+        ]
+    }
+
+@app.post("/debug/test-login")
+async def test_login_debug(credentials: dict, db: Session = Depends(get_db)):
+    """Debug endpoint to test login without complex validation."""
+    username = credentials.get("username")
+    password = credentials.get("password")
+    
+    if not username or password:
+        return {"error": "Missing username or password"}
+    
+    user = db.query(User).filter(User.username == username).first()
+    
+    if not user:
+        return {"error": f"User '{username}' not found in database"}
+    
+    password_check = verify_password(password, user.hashed_password)
+    
+    return {
+        "user_found": True,
+        "username": user.username,
+        "password_correct": password_check,
+        "user_active": user.is_active,
+        "user_role": user.role,
+        "message": "Login would succeed" if password_check and user.is_active else "Login would fail"
+    }
+
+@app.get("/debug/no-auth")
+async def test_no_auth():
+    """Test endpoint with no authentication required."""
+    return {
+        "message": "This endpoint works without authentication",
+        "timestamp": datetime.now().isoformat(),
+        "status": "success"
+    }
+
+@app.get("/debug/test-auth")
+async def test_auth_debug(request: Request, db: Session = Depends(get_db)):
+    """Debug endpoint to test authentication flow."""
+    try:
+        # Check for Authorization header
+        auth_header = request.headers.get("Authorization")
+        cookie_token = request.cookies.get("access_token")
+        
+        result = {
+            "headers": dict(request.headers),
+            "cookies": dict(request.cookies),
+            "auth_header_present": bool(auth_header),
+            "cookie_token_present": bool(cookie_token),
+            "auth_header_value": auth_header[:20] + "..." if auth_header else None,
+            "cookie_token_value": cookie_token[:20] + "..." if cookie_token else None
+        }
+        
+        # Try to extract token
+        token = None
+        if auth_header and auth_header.startswith("Bearer "):
+            token = auth_header.split(" ")[1]
+            result["token_source"] = "header"
+        elif cookie_token:
+            token = cookie_token
+            result["token_source"] = "cookie"
+        
+        if token:
+            try:
+                # Manually verify token
+                from database import jwt, SECRET_KEY, ALGORITHM
+                payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+                username = payload.get("sub")
+                result["token_valid"] = True
+                result["username_from_token"] = username
+                
+                # Check if user exists
+                user = db.query(User).filter(User.username == username).first()
+                result["user_exists"] = bool(user)
+                if user:
+                    result["user_active"] = user.is_active
+                    result["user_role"] = user.role
+                    
+            except Exception as e:
+                result["token_valid"] = False
+                result["token_error"] = str(e)
+        else:
+            result["token_found"] = False
+            
+        return result
+        
+    except Exception as e:
+        return {"error": f"Debug test failed: {str(e)}"}
     
 @app.get("/phi/materials")
 async def get_phi_materials(current_user: User = Depends(get_current_user)):
@@ -716,7 +866,7 @@ async def get_phi_materials(current_user: User = Depends(get_current_user)):
 
 # Buyer Dashboard with PHI Integration
 @app.get("/dashboard/procurement", response_model=ProcurementDashboard)
-async def get_procurement_dashboard(current_user: User = Depends(require_role("buyer"))):
+async def get_procurement_dashboard(current_user: User = Depends(require_role(["buyer"]))):
     """
     Generate a comprehensive procurement dashboard with PHI recommendations
     for all relevant materials.
@@ -810,7 +960,7 @@ async def get_procurement_dashboard(current_user: User = Depends(require_role("b
 async def get_purchase_recommendation(
     request: ForecastRequest,
     background_tasks: BackgroundTasks,
-    current_user: User = Depends(require_role("buyer"))
+    current_user: User = Depends(require_role(["buyer"]))
 ):
     """
     PHI (Procurement Heuristic Intelligence) model analyzes forecasts and sentiment

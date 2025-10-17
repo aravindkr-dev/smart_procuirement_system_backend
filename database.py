@@ -219,12 +219,19 @@ def get_current_user(db: Session = Depends(get_db), username: str = Depends(veri
         )
     return user
 
-def require_role(allowed_roles: list):
+def require_role(allowed_roles):
+    """
+    Role checker that accepts either a single role string or a list of roles.
+    """
+    # Convert single string to list for consistency
+    if isinstance(allowed_roles, str):
+        allowed_roles = [allowed_roles]
+    
     def role_checker(current_user: User = Depends(get_current_user)):
         if current_user.role not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Insufficient permissions"
+                detail=f"Insufficient permissions. Required roles: {allowed_roles}, your role: {current_user.role}"
             )
         return current_user
     return role_checker
