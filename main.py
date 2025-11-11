@@ -1153,6 +1153,127 @@ def create_phi_recommendation_chart(recommendations: List[PurchaseRecommendation
 os.makedirs('static', exist_ok=True)
 os.makedirs('models', exist_ok=True)
 
+# Admin User Management Endpoints
+@app.get("/admin/users")
+async def list_all_users(current_user: User = Depends(require_role(["admin"])), db: Session = Depends(get_db)):
+    """Get all users in the system (admin only)."""
+    users = db.query(User).all()
+    return {
+        "total_users": len(users),
+        "users": [
+            {
+                "id": user.id,
+                "username": user.username,
+                "email": user.email,
+                "full_name": user.full_name,
+                "role": user.role,
+                "is_active": user.is_active,
+                "created_at": user.created_at.isoformat() if user.created_at else None
+            }
+            for user in users
+        ]
+    }
+
+@app.put("/admin/users/{user_id}")
+async def update_user(
+    user_id: int, 
+    updates: dict, 
+    current_user: User = Depends(require_role(["admin"])), 
+    db: Session = Depends(get_db)
+):
+    """Update user details (admin only)."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Update allowed fields
+    if "full_name" in updates:
+        user.full_name = updates["full_name"]
+    if "email" in updates:
+        user.email = updates["email"]
+    if "role" in updates and updates["role"] in ["admin", "vendor", "buyer"]:
+        user.role = updates["role"]
+    if "is_active" in updates:
+        user.is_active = bool(updates["is_active"])
+    if "password" in updates:
+        user.hashed_password = get_password_hash(updates["password"])
+    
+    db.commit()
+    db.refresh(user)
+    
+    return {
+        "message": f"User {user.username} updated successfully",
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "full_name": user.full_name,
+            "role": user.role,
+            "is_active": user.is_active
+        }
+    }
+
+@app.delete("/admin/users/{user_id}")
+async def delete_user(
+    user_id: int, 
+    current_user: User = Depends(require_role(["admin"])), 
+    db: Session = Depends(get_db)
+):
+    """Delete a user (admin only)."""
+    if user_id == current_user.id:
+        raise HTTPException(status_code=400, detail="Cannot delete your own account")
+    
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    username = user.username
+    db.delete(user)
+    db.commit()
+    
+    return {"message": f"User {username} deleted successfully"}
+
+@app.post("/admin/users")
+async def create_user_admin(
+    user_data: UserRegister, 
+    current_user: User = Depends(require_role(["admin"])), 
+    db: Session = Depends(get_db)
+):
+    """Create a new user (admin only)."""
+    # Check if username already exists
+    if db.query(User).filter(User.username == user_data.username).first():
+        raise HTTPException(status_code=400, detail="Username already registered")
+    
+    # Check if email already exists
+    if db.query(User).filter(User.email == user_data.email).first():
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Create new user
+    hashed_password = get_password_hash(user_data.password)
+    db_user = User(
+        username=user_data.username,
+        email=user_data.email,
+        hashed_password=hashed_password,
+        full_name=user_data.full_name,
+        role=user_data.role.value
+    )
+    
+    db.add(db_user)
+    db.commit()
+    db.refresh(db_user)
+    
+    return {
+        "message": f"User {db_user.username} created successfully",
+        "user": {
+            "id": db_user.id,
+            "username": db_user.username,
+            "email": db_user.email,
+            "full_name": db_user.full_name,
+            "role": db_user.role,
+            "is_active": db_user.is_active
+        }
+    }
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
